@@ -4,12 +4,15 @@ import pytest
 
 from scripts.patch_linuxdo_runtime import (
     AUTH_TEST_NEEDLE,
+    BROWSER_OPTIONS_NEEDLE,
     COMPLETION_NEEDLE,
     COOKIE_FALLBACK_NEEDLE,
     COOKIE_VALIDATION_NEEDLE,
+    DISPLAY_NEEDLE,
     IMPORT_NEEDLE,
     LOGIN_FAILURE_NEEDLE,
     PROXY_NEEDLE,
+    SESSION_INIT_NEEDLE,
     TOPIC_LIST_NEEDLE,
     patch_file,
     patch_source,
@@ -20,7 +23,10 @@ def make_source() -> str:
     return "\n\n".join(
         [
             IMPORT_NEEDLE,
+            DISPLAY_NEEDLE,
+            BROWSER_OPTIONS_NEEDLE,
             PROXY_NEEDLE,
+            SESSION_INIT_NEEDLE,
             COOKIE_VALIDATION_NEEDLE,
             COOKIE_FALLBACK_NEEDLE,
             TOPIC_LIST_NEEDLE,
@@ -35,7 +41,11 @@ def test_patch_source_connects_all_runtime_guards() -> None:
     patched = patch_source(make_source())
 
     assert "import json" in patched
+    assert "LINUXDO_USE_DISPLAY" in patched
+    assert "LINUXDO_USE_CLOAKBROWSER" in patched
+    assert "co.set_browser_path(_cloakbrowser.ensure_binary())" in patched
     assert "co.set_proxy(proxy_url)" in patched
+    assert "self.session.proxies" in patched
     assert "/session/current.json" in patched
     assert "home_html_size=" in patched
     assert "通过未读计数标题" in patched

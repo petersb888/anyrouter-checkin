@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from utils.browser import launch_login_context, load_browser_login_settings
+from utils.browser import launch_login_context, load_browser_login_settings, verify_browser_login
 
 
 def test_browser_login_settings_records_profile_persistence(monkeypatch, tmp_path):
@@ -98,3 +98,33 @@ async def test_launch_login_context_closes_browser_for_ephemeral_context(monkeyp
 	assert context.closed is True
 	assert browser.closed is True
 	assert not settings.profile_dir.exists()
+
+
+@pytest.mark.asyncio
+async def test_verify_browser_login_falls_back_to_in_page_user_self_fetch() -> None:
+	class FakePage:
+		def __init__(self):
+			self.url = 'https://agentrouter.org/console'
+			self.evaluated = 0
+
+		def on(self, _event, _handler):
+			pass
+
+		def remove_listener(self, _event, _handler):
+			pass
+
+		async def goto(self, url, **_kwargs):
+			self.url = url
+
+		async def wait_for_load_state(self, *_args, **_kwargs):
+			pass
+
+		async def evaluate(self, _script):
+			self.evaluated += 1
+			return {'success': True, 'data': {'id': 42, 'username': 'tester'}}
+
+	page = FakePage()
+	profile = await verify_browser_login(page, 'https://agentrouter.org/console', 1000)
+
+	assert profile == {'id': 42, 'username': 'tester'}
+	assert page.evaluated == 1

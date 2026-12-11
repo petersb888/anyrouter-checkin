@@ -393,6 +393,40 @@ async def _parse_user_self_response(response) -> dict | None:
 	return _extract_user_profile(payload)
 
 
+async def _fetch_browser_user_profile(page: Page) -> dict | None:
+	"""在已登录的浏览器上下文中主动查询 /api/user/self，兼容 /console 读缓存场景。"""
+	try:
+		payload = await page.evaluate(
+			"""async () => {
+				let storedUser = null;
+				try {
+					storedUser = JSON.parse(localStorage.getItem('user') || 'null');
+				} catch {
+					storedUser = null;
+				}
+				const userId = storedUser && storedUser.id != null ? String(storedUser.id) : '';
+				const headers = { Accept: 'application/json' };
+				if (userId) headers['New-Api-User'] = userId;
+				try {
+					const resp = await fetch('/api/user/self', {
+						credentials: 'include',
+						cache: 'no-store',
+						headers,
+					});
+					if (resp.ok) {
+						return await resp.json();
+					}
+				} catch {
+					return null;
+				}
+				return null;
+			}"""
+		)
+	except Exception:  # nosec B110
+		return None
+	return _extract_user_profile(payload)
+
+
 async def is_logged_in(page: Page) -> bool:
 	"""快速判断：是否在 /console，或仍停留在登录页。"""
 	url = page.url.lower()
@@ -452,10 +486,16 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 			pass
 
 		if captured_profile is None:
+			captured_profile = await _fetch_browser_user_profile(page)
+
+		if captured_profile is None:
 			try:
 				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
 			except TimeoutError:
 				pass
+
+		if captured_profile is None:
+			captured_profile = await _fetch_browser_user_profile(page)
 	finally:
 		page.remove_listener('response', on_response)
 

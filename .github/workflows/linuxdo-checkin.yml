@@ -73,6 +73,27 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
+          python -m pip install "cloakbrowser==0.3.31"
+
+      - name: 安装 Xvfb
+        if: inputs.notification_test != true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb
+
+      - name: 缓存 CloakBrowser 二进制
+        if: inputs.notification_test != true
+        uses: actions/cache@v5
+        with:
+          path: ~/.cloakbrowser
+          key: ${{ runner.os }}-cloakbrowser-v1
+          restore-keys: |
+            ${{ runner.os }}-cloakbrowser-
+
+      - name: 安装 CloakBrowser
+        if: inputs.notification_test != true
+        run: |
+          python -m cloakbrowser install
 
       - name: 配置可选代理
         env:
@@ -114,10 +135,12 @@ jobs:
         working-directory: linuxdo-checkin
         env:
           LINUXDO_AUTH_TEST_ONLY: ${{ inputs.auth_test_only }}
+          LINUXDO_USE_DISPLAY: "true"
+          LINUXDO_USE_CLOAKBROWSER: "true"
         run: |
           marker="$RUNNER_TEMP/linuxdo-success"
           rm -f "$marker"
-          LINUXDO_SUCCESS_MARKER="$marker" python main.py
+          LINUXDO_SUCCESS_MARKER="$marker" xvfb-run -a --server-args="-screen 0 1920x1080x24" python main.py
           test -f "$marker"
 
       - name: 推送 LinuxDO 成功通知

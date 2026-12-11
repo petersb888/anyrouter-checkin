@@ -6,6 +6,49 @@ from pathlib import Path
 IMPORT_NEEDLE = "import os\n"
 IMPORT_REPLACEMENT = "import json\nimport os\n"
 
+DISPLAY_NEEDLE = 'os.environ.pop("DISPLAY", None)\n'
+DISPLAY_REPLACEMENT = (
+    'if os.environ.get("LINUXDO_USE_DISPLAY", "").strip().lower() != "true":\n'
+    '    os.environ.pop("DISPLAY", None)\n'
+)
+
+BROWSER_OPTIONS_NEEDLE = """        co = (
+            ChromiumOptions()
+            .headless(True)
+            .incognito(True)
+            .set_argument("--no-sandbox")
+        )
+        co.set_user_agent(
+            f"Mozilla/5.0 ({platformIdentifier}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        )"""
+BROWSER_OPTIONS_REPLACEMENT = """        use_display = (
+            os.environ.get("LINUXDO_USE_DISPLAY", "").strip().lower() == "true"
+            and bool(os.environ.get("DISPLAY"))
+        )
+        use_cloak = os.environ.get("LINUXDO_USE_CLOAKBROWSER", "").strip().lower() == "true"
+        co = (
+            ChromiumOptions()
+            .headless(not use_display)
+            .incognito(True)
+            .set_argument("--no-sandbox")
+        )
+        if use_cloak:
+            import cloakbrowser as _cloakbrowser
+
+            co.set_browser_path(_cloakbrowser.ensure_binary())
+            for _cloak_arg in _cloakbrowser.build_args(True, None, headless=not use_display):
+                if _cloak_arg == "--no-sandbox":
+                    continue
+                if "=" in _cloak_arg:
+                    _arg_name, _arg_val = _cloak_arg.split("=", 1)
+                    co.set_argument(_arg_name, _arg_val)
+                else:
+                    co.set_argument(_cloak_arg)
+        else:
+            co.set_user_agent(
+                f"Mozilla/5.0 ({platformIdentifier}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+            )"""
+
 PROXY_NEEDLE = "        self.browser = Chromium(co)"
 PROXY_REPLACEMENT = "\n".join(
     [
@@ -13,6 +56,16 @@ PROXY_REPLACEMENT = "\n".join(
         "        if proxy_url:",
         "            co.set_proxy(proxy_url)",
         "        self.browser = Chromium(co)",
+    ]
+)
+
+SESSION_INIT_NEEDLE = "        self.session = requests.Session()"
+SESSION_INIT_REPLACEMENT = "\n".join(
+    [
+        "        self.session = requests.Session()",
+        '        _proxy_url = os.environ.get("CHECKIN_PROXY_URL", "").strip()',
+        "        if _proxy_url:",
+        '            self.session.proxies = {"http": _proxy_url, "https": _proxy_url}',
     ]
 )
 
@@ -32,7 +85,21 @@ COOKIE_VALIDATION_NEEDLE = """        # 验证登录状态
             logger.info("Cookie 登录验证成功")
             return True"""
 
-COOKIE_VALIDATION_REPLACEMENT = """        # 先检查页面元素，再使用 Discourse 会话 API，避免页面结构变化造成误判。
+COOKIE_VALIDATION_REPLACEMENT = """        # 先等待 Cloudflare JS 质询页自动通过，再检查页面元素和 Discourse 会话 API。
+        for _cf_attempt in range(15):
+            try:
+                _title_now = str(self.page.title or "").lower()
+                _html_now = (self.page.html or "").lower()
+            except Exception:
+                break
+            if (
+                "just a moment" not in _title_now
+                and "请稍候" not in _title_now
+                and "cf-chl" not in _html_now
+            ):
+                break
+            time.sleep(1)
+
         home_html = self.page.html or ""
         try:
             user_ele = self.page.ele("@id=current-user")
@@ -214,7 +281,20 @@ def _replace_once(source: str, needle: str, replacement: str, label: str) -> str
 
 def patch_source(source: str) -> str:
     source = _replace_once(source, IMPORT_NEEDLE, IMPORT_REPLACEMENT, "json import")
+    source = _replace_once(source, DISPLAY_NEEDLE, DISPLAY_REPLACEMENT, "DISPLAY 保留")
+    source = _replace_once(
+        source,
+        BROWSER_OPTIONS_NEEDLE,
+        BROWSER_OPTIONS_REPLACEMENT,
+        "浏览器隐身参数",
+    )
     source = _replace_once(source, PROXY_NEEDLE, PROXY_REPLACEMENT, "代理配置")
+    source = _replace_once(
+        source,
+        SESSION_INIT_NEEDLE,
+        SESSION_INIT_REPLACEMENT,
+        "requests 代理配置",
+    )
     source = _replace_once(
         source,
         COOKIE_VALIDATION_NEEDLE,
