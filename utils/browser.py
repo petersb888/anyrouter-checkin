@@ -393,10 +393,10 @@ async def _parse_user_self_response(response) -> dict | None:
 	return _extract_user_profile(payload)
 
 
-async def _fetch_browser_user_profile(page: Page) -> dict | None:
-	"""在已登录的浏览器上下文中主动查询 /api/user/self，兼容 /console 读缓存场景。"""
+async def _fetch_browser_user_profile(page: Page) -> tuple[dict | None, dict | None, str]:
+	"""在已登录的浏览器上下文中主动查询 /api/user/self，并返回轻量诊断信息。"""
 	try:
-		payload = await page.evaluate(
+		raw = await page.evaluate(
 			"""async () => {
 				let storedUser = null;
 				try {
@@ -413,18 +413,48 @@ async def _fetch_browser_user_profile(page: Page) -> dict | None:
 						cache: 'no-store',
 						headers,
 					});
-					if (resp.ok) {
-						return await resp.json();
+					const ct = (resp.headers.get('content-type') || '').toLowerCase();
+					const text = await resp.text();
+					let payload = null;
+					try {
+						payload = JSON.parse(text);
+					} catch {
+						payload = null;
 					}
-				} catch {
-					return null;
+					return {
+						status: resp.status,
+						ok: resp.ok,
+						ct,
+						snippet: text.replace(/\\s+/g, ' ').slice(0, 120),
+						payload,
+						localUser: storedUser,
+					};
+				} catch (err) {
+					return {
+						status: 0,
+						ok: false,
+						ct: '',
+						snippet: String(err || '').slice(0, 120),
+						payload: null,
+						localUser: storedUser,
+					};
 				}
-				return null;
 			}"""
 		)
-	except Exception:  # nosec B110
-		return None
-	return _extract_user_profile(payload)
+	except Exception as exc:  # nosec B110
+		return None, None, f'evaluate_error={type(exc).__name__}'
+
+	if isinstance(raw, dict) and ('status' in raw or 'localUser' in raw):
+		payload = raw.get('payload')
+		profile = _extract_user_profile(payload) if raw.get('ok') else None
+		local_profile = _extract_user_profile(raw.get('localUser'))
+		diag = (
+			f"status={raw.get('status')}, ct={raw.get('ct')!r}, "
+			f"has_local_user={bool(local_profile)}, snippet={raw.get('snippet')!r}"
+		)
+		return profile, local_profile, diag
+
+	return _extract_user_profile(raw), None, 'direct_mock'
 
 
 async def is_logged_in(page: Page) -> bool:
@@ -485,17 +515,31 @@ async def verify_browser_login(page: Page, console_url: str, timeout_ms: int) ->
 		except Exception:  # nosec B110
 			pass
 
+		local_profile: dict | None = None
+		last_diag = ''
 		if captured_profile is None:
-			captured_profile = await _fetch_browser_user_profile(page)
+			captured_profile, local_profile, last_diag = await _fetch_browser_user_profile(page)
 
-		if captured_profile is None:
+		if captured_profile is None and not ('has_local_user=True' in last_diag and 'status=200' in last_diag):
 			try:
-				await asyncio.wait_for(verified.wait(), timeout=verify_timeout / 1000)
+				await asyncio.wait_for(verified.wait(), timeout=min(verify_timeout / 1000, 12.0))
 			except TimeoutError:
 				pass
 
 		if captured_profile is None:
-			captured_profile = await _fetch_browser_user_profile(page)
+			captured_profile, local_profile, last_diag = await _fetch_browser_user_profile(page)
+
+		if (
+			captured_profile is None
+			and local_profile is not None
+			and CONSOLE_PATH in page.url.lower()
+			and await has_session_cookie(page)
+			and ('html' in last_diag or 'status=0' in last_diag)
+		):
+			print(f'[WARN] {USER_SELF_API_SUFFIX} intercepted ({last_diag}); using logged-in /console session')
+			captured_profile = local_profile
+		elif captured_profile is None and last_diag:
+			print(f'[WARN] {USER_SELF_API_SUFFIX} probe failed ({last_diag})')
 	finally:
 		page.remove_listener('response', on_response)
 

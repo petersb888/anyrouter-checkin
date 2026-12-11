@@ -15,11 +15,13 @@ leaves the most promising node selected and lets the browser decide.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import os
 import re
 import sys
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -70,21 +72,28 @@ _INFO_NODE_MARKERS = (
 	'频道',
 )
 _NATIVE_NODE_MARKERS = ('原生', '家宽', '住宅', 'native', 'residential')
+_ASIA_DIRECT_MARKERS = ('台湾', '韩国', '香港', '日本', '新加坡', 'taiwan', 'korea', 'hong', 'japan', 'singapore')
+_TRANSIT_MARKERS = ('专线', '2x', 'relay', 'iplc', 'iepl')
 _IPV6_MARKER_RE = re.compile(r'ipv6', re.IGNORECASE)
 _ISP_MARKER_RE = re.compile(r'(?<![a-z0-9])isp(?![a-z0-9])', re.IGNORECASE)
+_INFO_NODE_PRIORITY = 4
 
 
 def _node_priority(name: str) -> int:
-	"""Prefer native/residential exits over datacenter, IPv6, and banner entries."""
+	"""Prefer native/residential exits over regular Asia, other, IPv6, and banner entries."""
 
 	lower = name.lower()
 	if any(marker in lower for marker in _INFO_NODE_MARKERS):
-		return 3
+		return _INFO_NODE_PRIORITY
 	if _IPV6_MARKER_RE.search(name):
-		return 2
+		return 3
 	if any(marker in lower for marker in _NATIVE_NODE_MARKERS) or _ISP_MARKER_RE.search(name):
 		return 0
-	return 1
+	if any(marker in lower for marker in _ASIA_DIRECT_MARKERS) and not any(
+		marker in lower for marker in _TRANSIT_MARKERS
+	):
+		return 1
+	return 2
 
 
 def prioritize_nodes(nodes: list[str]) -> list[str]:
@@ -304,6 +313,65 @@ def _probe_node(
 	return ProbeResult(status=status, classification=classify_probe_response(status, body))
 
 
+def _browser_verify_nodes(
+	controller_url: str,
+	group: str,
+	proxy_url: str,
+	nodes: list[str],
+	*,
+	switch_timeout: float,
+	target_url: str = 'https://linux.do/',
+) -> str | None:
+	"""Use headless CloakBrowser to pick the first node that actually clears Cloudflare."""
+	from cloakbrowser import launch_async
+
+	async def _run() -> str | None:
+		browser = await launch_async(headless=True, proxy={'server': proxy_url})
+		try:
+			for index, node in enumerate(nodes, start=1):
+				print(f'[INFO] Browser probing node {index}/{len(nodes)}: {node}')
+				try:
+					_select_node(controller_url, group, node)
+				except RuntimeError as exc:
+					print(f'[WARN] Node {node} could not be selected: {exc}')
+					continue
+				if not _wait_for_node(controller_url, group, node, timeout=switch_timeout):
+					print(f'[WARN] Node {node} did not become active within {switch_timeout:g}s')
+					continue
+
+				context = await browser.new_context()
+				page = await context.new_page()
+				try:
+					await page.goto(target_url, wait_until='domcontentloaded', timeout=10_000)
+					cleared = False
+					title = ''
+					for _ in range(7):
+						title = (await page.title() or '').strip()
+						lower_title = title.lower()
+						if (
+							title
+							and 'just a moment' not in lower_title
+							and '请稍候' not in lower_title
+							and 'linux do' in lower_title
+						):
+							cleared = True
+							break
+						await asyncio.sleep(1.0)
+					if cleared:
+						print(f'[SUCCESS] Node {node} passed Cloudflare in CloakBrowser ({title!r})')
+						return node
+					print(f'[WARN] Node {node} did not clear Cloudflare in browser ({title!r})')
+				except Exception as exc:
+					print(f'[WARN] Node {node} browser probe failed: {type(exc).__name__}')
+				finally:
+					await context.close()
+			return None
+		finally:
+			await browser.close()
+
+	return asyncio.run(_run())
+
+
 def probe_nodes(
 	controller_url: str,
 	group: str,
@@ -316,6 +384,8 @@ def probe_nodes(
 	request_timeout: float = DEFAULT_REQUEST_TIMEOUT,
 	provider_ready_timeout: float = DEFAULT_PROVIDER_READY_TIMEOUT,
 	node_limit: int = 0,
+	browser_verify: bool = False,
+	browser_probe_fn: Callable[..., str | None] | None = None,
 ) -> str | None:
 	"""Try nodes in group order and leave the successful node selected.
 
@@ -337,6 +407,22 @@ def probe_nodes(
 	if not nodes:
 		print(f'[FAILED] Mihomo group {group!r} contains no candidate nodes', file=sys.stderr)
 		return None
+
+	if browser_verify:
+		browser_candidates = [node for node in nodes if _node_priority(node) < 3] or [
+			node for node in nodes if _node_priority(node) < _INFO_NODE_PRIORITY
+		] or nodes
+		probe_runner = browser_probe_fn or _browser_verify_nodes
+		matched = probe_runner(
+			controller_url,
+			group,
+			proxy_url,
+			browser_candidates,
+			switch_timeout=switch_timeout,
+		)
+		if matched:
+			return matched
+		print('[WARN] No node cleared Cloudflare in browser probe; falling back to HTTP session probe')
 
 	print(f'[INFO] Probing {len(nodes)} subscription node(s) against LinuxDO session API')
 	best_node: str | None = None
@@ -361,7 +447,7 @@ def probe_nodes(
 			return node
 		if result.classification in FALLBACK_CLASSIFICATION_ORDER:
 			rank = (
-				1 if _node_priority(node) == 3 else 0,
+				1 if _node_priority(node) == _INFO_NODE_PRIORITY else 0,
 				FALLBACK_CLASSIFICATION_ORDER.index(result.classification),
 			)
 			if best_rank is None or rank < best_rank:
@@ -411,6 +497,7 @@ def main() -> int:
 	parser.add_argument('--request-timeout', type=float, default=DEFAULT_REQUEST_TIMEOUT)
 	parser.add_argument('--provider-ready-timeout', type=float, default=DEFAULT_PROVIDER_READY_TIMEOUT)
 	parser.add_argument('--node-limit', type=int, default=0)
+	parser.add_argument('--browser-verify', action='store_true')
 	args = parser.parse_args()
 
 	cookie = os.getenv(args.cookie_env, '').strip()
@@ -438,6 +525,7 @@ def main() -> int:
 			request_timeout=args.request_timeout,
 			provider_ready_timeout=args.provider_ready_timeout,
 			node_limit=args.node_limit,
+			browser_verify=args.browser_verify,
 		)
 	except RuntimeError as exc:
 		print(f'[FAILED] {exc}', file=sys.stderr)

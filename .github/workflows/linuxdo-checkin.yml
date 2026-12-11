@@ -124,7 +124,8 @@ jobs:
         run: |
           python scripts/probe_mihomo_nodes.py \
             --proxy-url "$CHECKIN_PROXY_URL" \
-            --probe-url "https://linux.do/session/current.json"
+            --probe-url "https://linux.do/session/current.json" \
+            --browser-verify
 
       - name: 将代理接入 LinuxDO 浏览器
         if: inputs.notification_test != true

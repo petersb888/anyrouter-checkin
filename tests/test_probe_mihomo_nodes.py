@@ -273,3 +273,34 @@ def test_probe_nodes_does_not_let_banner_override_real_node(monkeypatch) -> None
 		)
 		== '香港原生IP-1|勿跑大流量'
 	)
+
+
+def test_probe_nodes_uses_browser_verify_when_enabled(monkeypatch) -> None:
+	nodes = ['剩余流量：182.38 GB', '香港原生IP-1|勿跑大流量', '韩国']
+	monkeypatch.setattr(
+		'scripts.probe_mihomo_nodes._wait_for_candidates',
+		lambda *_args, **_kwargs: (nodes, nodes[0]),
+	)
+	monkeypatch.setattr(
+		'scripts.probe_mihomo_nodes._probe_node',
+		lambda *_args, **_kwargs: pytest.fail('HTTP fallback should not run when browser probe clears Cloudflare'),
+	)
+	seen: list[list[str]] = []
+
+	def fake_browser_probe(_ctrl, _group, _proxy, candidates, *, switch_timeout):
+		seen.append(candidates)
+		return '韩国'
+
+	assert (
+		probe_nodes(
+			'http://controller',
+			'CHECKIN',
+			'http://proxy',
+			'https://linux.do/session/current.json',
+			'cookie',
+			browser_verify=True,
+			browser_probe_fn=fake_browser_probe,
+		)
+		== '韩国'
+	)
+	assert seen == [['香港原生IP-1|勿跑大流量', '韩国']]
