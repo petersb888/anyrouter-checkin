@@ -330,3 +330,47 @@ def test_run_check_in_requests_sends_bearer_authorization_for_access_token(monke
 	assert requests_seen[1][0] == 'POST'
 	assert requests_seen[1][1] == 'https://anyrouter.top/api/user/checkin'
 	assert requests_seen[1][2]['Authorization'] == 'Bearer nap_token_123'
+
+
+def test_agentrouter_uses_browser_profile_when_http_user_info_hits_aliyun_waf(monkeypatch):
+	import json as _json
+
+	class FakeWafResp:
+		status_code = 200
+		text = '<!doctype html><meta name="aliyun_waf_aa" content="x">'
+
+		def json(self):
+			raise _json.JSONDecodeError('Expecting value', self.text, 0)
+
+	class FakeClient:
+		def __init__(self, **_kwargs):
+			self.cookies = {}
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *_args):
+			return None
+
+		def get(self, _url, **_kwargs):
+			return FakeWafResp()
+
+	monkeypatch.setattr(checkin.httpx, 'Client', FakeClient)
+
+	provider = checkin.AppConfig.load_from_env().providers['agentrouter']
+	account = checkin.AccountConfig(cookies=None, provider='agentrouter', name='AgentRouter', email='u@e.com', password='pw')
+	browser_info = checkin._build_user_info_snapshot({'quota': 5000000, 'used_quota': 1000000})
+
+	ok, before, after = checkin.run_check_in_requests(
+		{'acw_tc': 'waf', 'session': 'sess'},
+		account,
+		'AgentRouter',
+		provider,
+		api_user_override='1234',
+		browser_user_info=browser_info,
+		use_proxy=True,
+	)
+
+	assert ok is True
+	assert before == browser_info
+	assert after == browser_info

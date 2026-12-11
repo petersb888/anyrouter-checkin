@@ -265,7 +265,7 @@ async def login_with_credentials(
 			success_msg += f', api_user={api_user}'
 		print(success_msg)
 		await context.close()
-		return BrowserLoginResult(cookies=all_cookies, api_user=api_user)
+		return BrowserLoginResult(cookies=all_cookies, api_user=api_user, user_profile=user_profile)
 
 	except Exception as e:
 		print(f'[FAILED] {account_name}: Error during login: {e}')
@@ -275,29 +275,55 @@ async def login_with_credentials(
 		return None
 
 
+def _build_user_info_snapshot(user_data: object) -> dict | None:
+	"""将服务端或浏览器登录返回的用户资料转为统一余额快照。"""
+	if not isinstance(user_data, dict):
+		return None
+	if user_data.get('quota') is None and user_data.get('used_quota') is None:
+		return None
+	quota = round((user_data.get('quota') or 0) / 500000, 2)
+	used_quota = round((user_data.get('used_quota') or 0) / 500000, 2)
+	return {
+		'success': True,
+		'quota': quota,
+		'used_quota': used_quota,
+		'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+	}
+
+
+def _is_waf_html_response(status_code: int, text: str) -> bool:
+	lower = text.lstrip().lower()
+	return status_code in (200, 403) and (
+		'aliyun_waf' in lower or '滑动验证' in lower or lower.startswith('<!doctype') or lower.startswith('<html')
+	)
+
+
 def get_user_info(client, headers, user_info_url: str):
 	"""获取用户信息"""
 	try:
 		response = client.get(user_info_url, headers=headers, timeout=30)
 
 		if response.status_code == 200:
-			data = response.json()
-			if data.get('success'):
-				user_data = data.get('data', {})
-				quota = round(user_data.get('quota', 0) / 500000, 2)
-				used_quota = round(user_data.get('used_quota', 0) / 500000, 2)
+			try:
+				data = response.json()
+			except ValueError:
+				waf_blocked = _is_waf_html_response(response.status_code, response.text)
+				snippet = ' '.join(response.text.split())[:160]
 				return {
-					'success': True,
-					'quota': quota,
-					'used_quota': used_quota,
-					'display': f':money: Current balance: ${quota}, Used: ${used_quota}',
+					'success': False,
+					'waf_blocked': waf_blocked,
+					'error': f'Failed to get user info: HTTP {response.status_code} non-JSON response - {snippet}',
 				}
+			if data.get('success'):
+				snapshot = _build_user_info_snapshot(data.get('data', {}))
+				if snapshot is not None:
+					return snapshot
 		# 失败响应只含错误说明，不含凭证，打印片段便于定位 401 原因。
 		snippet = ' '.join(response.text.split())[:160]
 		error = f'Failed to get user info: HTTP {response.status_code}'
 		if snippet:
 			error = f'{error} - {snippet}'
-		return {'success': False, 'error': error}
+		return {'success': False, 'waf_blocked': _is_waf_html_response(response.status_code, response.text), 'error': error}
 	except Exception as e:
 		return {'success': False, 'error': f'Failed to get user info: {str(e)[:50]}...'}
 
@@ -487,6 +513,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
 	resolved_access_token: str | None = None
+	browser_user_info: dict | None = None
 	auth_method = None
 	if account.has_access_token():
 		print(f'[INFO] {account_name}: Using configured access_token (Bearer auth)...')
@@ -536,6 +563,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
 			resolved_access_token = getattr(login_result, 'access_token', None)
+			browser_user_info = _build_user_info_snapshot(getattr(login_result, 'user_profile', None))
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -570,6 +598,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		provider_config,
 		api_user_override=resolved_api_user,
 		access_token_override=resolved_access_token,
+		browser_user_info=browser_user_info,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -582,6 +611,7 @@ def run_check_in_requests(
 	*,
 	api_user_override: str | None = None,
 	access_token_override: str | None = None,
+	browser_user_info: dict | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -657,6 +687,17 @@ def run_check_in_requests(
 			if user_info_after and user_info_after.get('success'):
 				print(f'[INFO] {account_name}: Check-in completed automatically (triggered by user info request)')
 				return True, user_info_before, user_info_after
+			if (
+				browser_user_info
+				and browser_user_info.get('success')
+				and user_info_after
+				and user_info_after.get('waf_blocked')
+			):
+				print(
+					f'[INFO] {account_name}: Browser login check-in completed '
+					'(/api/user/self HTTP query hit WAF; using verified browser profile)'
+				)
+				return True, browser_user_info, browser_user_info
 			error = user_info_after.get('error', 'Unknown error') if user_info_after else 'Unknown error'
 			print(f'[FAILED] {account_name}: Auto check-in failed - {error}')
 			return False, user_info_before, user_info_after
