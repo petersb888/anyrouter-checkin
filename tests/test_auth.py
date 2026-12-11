@@ -128,3 +128,94 @@ def test_api_credential_login_rejects_failed_response(monkeypatch):
 
 async def _failed_post(_url, **_kwargs):
 	return FakeResponse(401, {'success': False})
+
+
+def test_api_credential_login_extracts_bearer_access_token_and_nested_user(monkeypatch):
+	class BearerClient(FakeAsyncClient):
+		def __init__(self, **kwargs):
+			super().__init__(**kwargs)
+			self.cookies = {}
+
+		async def post(self, url, **kwargs):
+			self.post_calls.append((url, kwargs))
+			return FakeResponse(
+				200,
+				{
+					'success': True,
+					'data': {
+						'access_token': 'jwt-access-token',
+						'token_type': 'Bearer',
+						'user': {'id': 79296, 'username': 'linuxdo_79296'},
+					},
+				},
+			)
+
+		async def get(self, url, **kwargs):
+			self.get_calls.append((url, kwargs))
+			return FakeResponse(200, {'success': True, 'data': {'id': 79296, 'username': 'linuxdo_79296'}})
+
+	client = BearerClient()
+	monkeypatch.setattr(auth.httpx, 'AsyncClient', lambda **kwargs: client)
+	monkeypatch.setattr(auth, 'get_proxy_server', lambda use_proxy: None)
+
+	result = asyncio.run(
+		auth.login_with_api_credentials(
+			'https://anyrouter.top',
+			'/api/user/login',
+			'/api/user/self',
+			'user@example.com',
+			'secret',
+			account_name='AnyRouter',
+		)
+	)
+
+	assert result is not None
+	assert result.access_token == 'jwt-access-token'
+	assert result.api_user == '79296'
+	assert client.get_calls[0][1]['headers']['Authorization'] == 'Bearer jwt-access-token'
+
+
+def test_refresh_access_token_exchanges_refresh_cookie():
+	class SyncClient:
+		def __init__(self, response):
+			self.response = response
+			self.calls = []
+
+		def post(self, url, **kwargs):
+			self.calls.append((url, kwargs))
+			return self.response
+
+	ok_resp = FakeResponse(
+		200,
+		{
+			'success': True,
+			'data': {
+				'access_token': 'refreshed-jwt',
+				'user': {'id': 79296},
+			},
+		},
+	)
+	ok_resp.text = '{"success":true}'
+	client = SyncClient(ok_resp)
+
+	res = auth.refresh_access_token(
+		client,
+		'https://anyrouter.top',
+		{'Origin': 'https://anyrouter.top'},
+		account_name='AnyRouter',
+	)
+
+	assert res == ('refreshed-jwt', '79296')
+	assert client.calls[0][0] == 'https://anyrouter.top/api/user/auth/refresh'
+
+	fail_resp = FakeResponse(401, {'success': False, 'code': 'AUTH_UNAUTHORIZED'})
+	fail_resp.text = '{"success":false}'
+	assert (
+		auth.refresh_access_token(
+			SyncClient(fail_resp),
+			'https://anyrouter.top',
+			{},
+			account_name='AnyRouter',
+		)
+		is None
+	)

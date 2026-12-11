@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from dataclasses import dataclass
@@ -43,6 +44,53 @@ FALLBACK_CLASSIFICATION_ORDER = (
 	'cloudflare-challenge',
 	'non-json-response',
 )
+_INFO_NODE_MARKERS = (
+	'剩余流量',
+	'已用流量',
+	'总流量',
+	'永久流量',
+	'流量重置',
+	'距离下次重置',
+	'重置剩余',
+	'套餐到期',
+	'到期时间',
+	'过期时间',
+	'服务到期',
+	'官网',
+	'更新软件',
+	'更新订阅',
+	'建议每天',
+	'请充值',
+	'如果很少节点',
+	'最新地址',
+	'备用地址',
+	'失联',
+	'电报群',
+	'tg群',
+	'频道',
+)
+_NATIVE_NODE_MARKERS = ('原生', '家宽', '住宅', 'native', 'residential')
+_IPV6_MARKER_RE = re.compile(r'ipv6', re.IGNORECASE)
+_ISP_MARKER_RE = re.compile(r'(?<![a-z0-9])isp(?![a-z0-9])', re.IGNORECASE)
+
+
+def _node_priority(name: str) -> int:
+	"""Prefer native/residential exits over datacenter, IPv6, and banner entries."""
+
+	lower = name.lower()
+	if any(marker in lower for marker in _INFO_NODE_MARKERS):
+		return 3
+	if _IPV6_MARKER_RE.search(name):
+		return 2
+	if any(marker in lower for marker in _NATIVE_NODE_MARKERS) or _ISP_MARKER_RE.search(name):
+		return 0
+	return 1
+
+
+def prioritize_nodes(nodes: list[str]) -> list[str]:
+	"""Stably order candidate nodes by residential preference without dropping banner entries."""
+
+	return sorted(nodes, key=_node_priority)
 
 
 @dataclass(frozen=True)
@@ -283,6 +331,7 @@ def probe_nodes(
 		timeout=max(provider_ready_timeout, switch_timeout),
 		provider=provider,
 	)
+	nodes = prioritize_nodes(nodes)
 	if node_limit > 0:
 		nodes = nodes[:node_limit]
 	if not nodes:
@@ -291,6 +340,7 @@ def probe_nodes(
 
 	print(f'[INFO] Probing {len(nodes)} subscription node(s) against LinuxDO session API')
 	best_node: str | None = None
+	best_rank: tuple[int, int] | None = None
 	best_classification: str | None = None
 	best_status: int | None = None
 	for index, node in enumerate(nodes, start=1):
@@ -310,9 +360,13 @@ def probe_nodes(
 			print(f'[SUCCESS] Node {node} returned an authenticated LinuxDO session (HTTP {status_text})')
 			return node
 		if result.classification in FALLBACK_CLASSIFICATION_ORDER:
-			rank = FALLBACK_CLASSIFICATION_ORDER.index(result.classification)
-			if best_node is None or rank < FALLBACK_CLASSIFICATION_ORDER.index(best_classification):
+			rank = (
+				1 if _node_priority(node) == 3 else 0,
+				FALLBACK_CLASSIFICATION_ORDER.index(result.classification),
+			)
+			if best_rank is None or rank < best_rank:
 				best_node = node
+				best_rank = rank
 				best_classification = result.classification
 				best_status = result.status
 		print(f'[WARN] Node {node} rejected the session probe: HTTP {status_text}, {result.classification}')

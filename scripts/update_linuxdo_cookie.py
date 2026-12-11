@@ -74,6 +74,7 @@ class AnyRouterUpdate:
     input_count: int
     ignored_names: tuple[str, ...]
     api_user: str
+    access_token: str | None = None
 
 
 @dataclass(frozen=True)
@@ -225,29 +226,58 @@ def _parse_cookie_header(raw_header: str) -> dict[str, str]:
     return result
 
 
-def build_anyrouter_update(raw_input: str, api_user: str) -> AnyRouterUpdate:
-    """Build the ``ANYROUTER_ACCOUNTS`` JSON from Editor JSON or a Cookie header.
+def build_anyrouter_update(raw_input: str, api_user: str = "") -> AnyRouterUpdate:
+    """Build the ``ANYROUTER_ACCOUNTS`` JSON from an Access Token, Editor JSON, or Cookie header.
 
-    AnyRouter requires ``New-Api-User`` in addition to the session cookie.
-    ``api_user`` is deliberately mandatory and is never guessed from a cookie,
-    because a stale or guessed ID produces a misleading HTTP 401.
+    New-API v1.0+ (AnyRouter) authenticates dashboard API requests via
+    ``Authorization: Bearer <access_token>``.  Users can supply a Personal
+    Access Token (``nap_...``) directly without ``New-Api-User``.  Legacy
+    ``session`` cookies still require a positive-integer ``api_user``.
     """
-
-    api_user = api_user.strip()
-    if not api_user.isdigit() or int(api_user) <= 0:
-        raise CookieFormatError(
-            "AnyRouter 的 New-Api-User 必须是登录请求中的正整数 ID；"
-            "请从 Network 请求头复制，不能填用户名。"
-        )
 
     text = raw_input.strip()
     if not text:
-        raise CookieFormatError("输入为空，请粘贴 Cookie-Editor JSON 或 Cookie header。")
+        raise CookieFormatError("输入为空，请粘贴个人访问令牌（nap_...）、Cookie-Editor JSON 或 Cookie header。")
+
+    if (
+        len(text) >= 12
+        and not any(ch.isspace() for ch in text)
+        and not any(ch in text for ch in ("=", ";", "{", "[", '"', "'"))
+    ):
+        secret_value = json.dumps(
+            [{"name": "AnyRouter", "access_token": text}],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return AnyRouterUpdate(
+            secret_value=secret_value,
+            cookie_names=(),
+            input_count=1,
+            ignored_names=(),
+            api_user="",
+            access_token=text,
+        )
 
     try:
         data = _load_json(text)
     except CookieFormatError:
         data = None
+
+    if isinstance(data, dict) and isinstance(data.get("access_token"), str) and data["access_token"].strip():
+        token = data["access_token"].strip()
+        secret_value = json.dumps(
+            [{"name": "AnyRouter", "access_token": token}],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return AnyRouterUpdate(
+            secret_value=secret_value,
+            cookie_names=(),
+            input_count=1,
+            ignored_names=(),
+            api_user="",
+            access_token=token,
+        )
 
     items: list[dict[str, Any]] | None = None
     if data is not None:
@@ -287,18 +317,45 @@ def build_anyrouter_update(raw_input: str, api_user: str) -> AnyRouterUpdate:
         }
         input_count = len(cookies)
 
-    if "session" not in cookies:
-        raise CookieFormatError(
-            "AnyRouter Cookie 中缺少 session；请在 anyrouter.top 登录后重新导出。"
-        )
-
-    # WAF cookies are bound to the browser/IP that obtained them.  The
-    # workflow deliberately obtains fresh values on the runner, so storing
-    # these input values would make a later run fail with a stale/foreign WAF
-    # challenge.  Keep only the durable authentication cookie in the secret.
-    for name in ANYROUTER_WAF_COOKIE_NAMES:
+    for name in (*ANYROUTER_WAF_COOKIE_NAMES, "new_api_has_session"):
         if name in cookies:
             ignored_names.add(name)
+
+    if "new_api_refresh" in cookies:
+        ordered_names = ("new_api_refresh",)
+        cookie_payload = {"new_api_refresh": cookies["new_api_refresh"]}
+        secret_value = json.dumps(
+            [{"name": "AnyRouter", "cookies": cookie_payload}],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        return AnyRouterUpdate(
+            secret_value=secret_value,
+            cookie_names=ordered_names,
+            input_count=input_count,
+            ignored_names=tuple(sorted(ignored_names)),
+            api_user="",
+        )
+
+    if "session" not in cookies:
+        if "new_api_has_session" in cookies:
+            raise CookieFormatError(
+                "检测到 AnyRouter 已升级新版鉴权：导出的 Cookie 仅含 new_api_has_session 提示标识，"
+                "缺少实际凭据（new_api_refresh 为 /api/user/auth 下的 HttpOnly Cookie 且每次刷新会轮换）。"
+                "请到 AnyRouter「安全与访问 -> 访问令牌」创建永不过期的访问令牌"
+                "（勾选 profile:read、wallet:read、wallet:write），直接粘贴 nap_... 令牌到此即可（无需 New-Api-User）。"
+            )
+        raise CookieFormatError(
+            "AnyRouter Cookie 中缺少 session（新版请改用 AnyRouter「安全与访问 -> 访问令牌」生成的 nap_... 访问令牌）。"
+        )
+
+    api_user = api_user.strip()
+    if not api_user.isdigit() or int(api_user) <= 0:
+        raise CookieFormatError(
+            "AnyRouter 的 New-Api-User 必须是登录请求中的正整数 ID；"
+            "请从 Network 请求头复制，不能填用户名。"
+        )
+
     ordered_names = ("session",)
     cookie_payload = {name: cookies[name] for name in ordered_names}
     secret_value = json.dumps(
@@ -692,8 +749,9 @@ class CookieUpdaterApp:
             self.api_user_entry.configure(state=NORMAL)
             self.hint.configure(
                 text=(
-                    "AnyRouter 只上传 session；运行时会自动获取新的 WAF Cookie。"
-                    "必须填写已登录请求中的 New-Api-User。"
+                    "AnyRouter 推荐粘贴「安全与访问 -> 访问令牌」创建的永不过期令牌（nap_...，"
+                    "勾选 profile:read / wallet:read / wallet:write），此时无需填写 New-Api-User；"
+                    "旧版 session Cookie 才需要 New-Api-User。"
                 )
             )
         elif target == "agentrouter":
@@ -809,11 +867,18 @@ class CookieUpdaterApp:
             else ""
         )
         if isinstance(update, AnyRouterUpdate):
-            self._set_preview(
-                f"目标：AnyRouter；New-Api-User：{update.api_user}\n"
-                f"输入条目：{update.input_count}；上传 Cookie：{', '.join(update.cookie_names)}{ignored}\n"
-                "将写入 ANYROUTER_ACCOUNTS；Cookie 值已隐藏，不会写入本地文件。"
-            )
+            if update.access_token:
+                self._set_preview(
+                    "目标：AnyRouter；认证方式：个人访问令牌 (Access Token，无需 New-Api-User)\n"
+                    "将写入 ANYROUTER_ACCOUNTS；令牌值已隐藏，不会写入本地文件。"
+                )
+            else:
+                api_user_hint = update.api_user or "未填写"
+                self._set_preview(
+                    f"目标：AnyRouter；New-Api-User：{api_user_hint}\n"
+                    f"输入条目：{update.input_count}；上传 Cookie：{', '.join(update.cookie_names)}{ignored}\n"
+                    "将写入 ANYROUTER_ACCOUNTS；Cookie 值已隐藏，不会写入本地文件。"
+                )
         elif isinstance(update, ApiChatGPTUpdate):
             api_user_hint = update.api_user or "未填写（可选）"
             self._set_preview(
@@ -870,7 +935,11 @@ class CookieUpdaterApp:
             f"{action}？\n\n目标：{repository}/{environment}\n"
             f"上传目标：{target_name}\n"
             + (
-                f"New-Api-User：{update.api_user}\n"
+                (
+                    "认证方式：个人访问令牌 (Access Token)\n"
+                    if update.access_token
+                    else f"New-Api-User：{update.api_user or '未填写'}\n"
+                )
                 if isinstance(update, AnyRouterUpdate)
                 else (
                     f"New-Api-User：{update.api_user or '未填写（可选）'}\n"
@@ -934,7 +1003,12 @@ class CookieUpdaterApp:
 
     @staticmethod
     def _secret_parts(update: CookieUpdate | AnyRouterUpdate | ApiChatGPTUpdate) -> list[str]:
-        if isinstance(update, (AnyRouterUpdate, ApiChatGPTUpdate)):
+        if isinstance(update, AnyRouterUpdate):
+            parts = [update.secret_value]
+            if update.access_token:
+                parts.append(update.access_token)
+            return parts
+        if isinstance(update, ApiChatGPTUpdate):
             return [update.secret_value]
         return [update.header, *[part.split("=", 1)[1] for part in update.header.split("; ")]]
 

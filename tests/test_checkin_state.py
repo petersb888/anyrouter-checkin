@@ -199,3 +199,134 @@ def test_non_apichatgpt_balance_polling_is_not_delayed(monkeypatch):
 
 	assert result == after
 	assert sleep_calls == []
+
+
+def test_prepare_cookies_prefers_fresh_waf_cookies_over_stale_user_cookies(monkeypatch):
+	async def fake_waf(*_args, **_kwargs):
+		return {'acw_tc': 'fresh-acw', 'acw_sc__v2': 'fresh-sc'}
+
+	monkeypatch.setattr(checkin, 'get_waf_cookies_with_browser', fake_waf)
+	provider = SimpleNamespace(
+		domain='https://anyrouter.top',
+		login_path='/sign-in',
+		waf_cookie_names=['acw_tc', 'acw_sc__v2'],
+		use_proxy=False,
+		needs_waf_cookies=lambda: True,
+	)
+
+	merged = asyncio.run(
+		checkin.prepare_cookies(
+			'AnyRouter',
+			provider,
+			{'acw_tc': 'stale-acw', 'session': 'user-sess'},
+		)
+	)
+
+	assert merged == {'acw_tc': 'fresh-acw', 'acw_sc__v2': 'fresh-sc', 'session': 'user-sess'}
+
+
+def test_check_in_account_with_access_token_uses_bearer_auth_and_waf_cookies(monkeypatch):
+	async def fake_waf(*_args, **_kwargs):
+		return {'acw_tc': 'waf1', 'cdn_sec_tc': 'waf2', 'acw_sc__v2': 'waf3'}
+
+	captured = {}
+
+	def fake_run(all_cookies, account, account_name, provider_config, **kwargs):
+		captured['cookies'] = all_cookies
+		captured['access_token_override'] = kwargs.get('access_token_override')
+		return True, {'success': True, 'quota': 100.0}, {'success': True, 'quota': 125.0}
+
+	monkeypatch.setattr(checkin, 'get_waf_cookies_with_browser', fake_waf)
+	monkeypatch.setattr(checkin, 'run_check_in_requests', fake_run)
+
+	app_config = checkin.AppConfig.load_from_env()
+	account = checkin.AccountConfig(cookies=None, provider='anyrouter', name='AnyRouter', access_token='nap_abc123')
+
+	ok, before, after = asyncio.run(checkin.check_in_account(account, 0, app_config))
+
+	assert ok is True
+	assert captured['cookies'] == {'acw_tc': 'waf1', 'cdn_sec_tc': 'waf2', 'acw_sc__v2': 'waf3'}
+	assert captured['access_token_override'] == 'nap_abc123'
+
+
+def test_agentrouter_browser_login_skips_redundant_waf_precheck(monkeypatch):
+	waf_calls = []
+
+	async def fake_waf(*args, **kwargs):
+		waf_calls.append((args, kwargs))
+		return {'acw_tc': 'waf'}
+
+	async def fake_browser_login(*_args, **_kwargs):
+		return checkin.BrowserLoginResult(cookies={'session': 'sess'}, api_user='123')
+
+	monkeypatch.setattr(checkin, 'get_waf_cookies_with_browser', fake_waf)
+	monkeypatch.setattr(checkin, 'login_with_credentials', fake_browser_login)
+	monkeypatch.setattr(checkin, 'run_check_in_requests', lambda *_a, **_kw: (True, None, None))
+
+	app_config = checkin.AppConfig.load_from_env()
+	account = checkin.AccountConfig(
+		cookies=None,
+		provider='agentrouter',
+		name='AgentRouter',
+		email='user@example.com',
+		password='secret',
+	)
+
+	ok, _, _ = asyncio.run(checkin.check_in_account(account, 0, app_config))
+
+	assert ok is True
+	assert waf_calls == []
+
+
+def test_run_check_in_requests_sends_bearer_authorization_for_access_token(monkeypatch):
+	requests_seen = []
+
+	class FakeResp:
+		def __init__(self, status_code, data):
+			self.status_code = status_code
+			self._data = data
+			self.text = str(data)
+
+		def json(self):
+			return self._data
+
+	class FakeClient:
+		def __init__(self, **_kwargs):
+			self.cookies = {}
+
+		def __enter__(self):
+			return self
+
+		def __exit__(self, *_args):
+			return None
+
+		def get(self, url, **kwargs):
+			requests_seen.append(('GET', url, kwargs['headers']))
+			return FakeResp(200, {'success': True, 'data': {'quota': 50000000, 'used_quota': 0}})
+
+		def post(self, url, **kwargs):
+			requests_seen.append(('POST', url, kwargs['headers']))
+			return FakeResp(200, {'success': True, 'message': 'Check-in successful'})
+
+	monkeypatch.setattr(checkin.httpx, 'Client', FakeClient)
+
+	provider = checkin.AppConfig.load_from_env().providers['anyrouter']
+	account = checkin.AccountConfig(cookies=None, provider='anyrouter', name='AnyRouter', access_token='nap_token_123')
+
+	ok, before, after = checkin.run_check_in_requests(
+		{'acw_tc': 'waf'},
+		account,
+		'AnyRouter',
+		provider,
+		access_token_override='nap_token_123',
+	)
+
+	assert ok is True
+	assert before['quota'] == 100.0
+	assert after['quota'] == 100.0
+	assert requests_seen[0][0] == 'GET'
+	assert requests_seen[0][2]['Authorization'] == 'Bearer nap_token_123'
+	assert 'new-api-user' not in requests_seen[0][2]
+	assert requests_seen[1][0] == 'POST'
+	assert requests_seen[1][1] == 'https://anyrouter.top/api/user/checkin'
+	assert requests_seen[1][2]['Authorization'] == 'Bearer nap_token_123'

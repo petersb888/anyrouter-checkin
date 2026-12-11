@@ -331,3 +331,46 @@ def test_build_agentrouter_update_requires_session() -> None:
 
     with _pytest.raises(_Err):
         build_agentrouter_update('[{"name": "acw_tc", "value": "x", "domain": "agentrouter.org"}]')
+
+
+def test_build_anyrouter_update_accepts_personal_access_token() -> None:
+    token = "nap_synthetic_personal_access_token_value"
+    update = build_anyrouter_update(token)
+
+    assert update.access_token == token
+    assert update.api_user == ""
+    assert update.cookie_names == ()
+    assert json.loads(update.secret_value) == [{"name": "AnyRouter", "access_token": token}]
+
+
+def test_build_anyrouter_update_accepts_refresh_cookie_without_api_user() -> None:
+    raw = json.dumps(
+        [
+            {"domain": "anyrouter.top", "name": "new_api_refresh", "value": "refresh-val"},
+            {"domain": "anyrouter.top", "name": "new_api_has_session", "value": "1"},
+            {"domain": "anyrouter.top", "name": "acw_tc", "value": "old-acw"},
+        ]
+    )
+
+    update = build_anyrouter_update(raw)
+
+    assert update.cookie_names == ("new_api_refresh",)
+    assert update.api_user == ""
+    assert update.ignored_names == ("acw_tc", "new_api_has_session")
+    assert json.loads(update.secret_value) == [
+        {"name": "AnyRouter", "cookies": {"new_api_refresh": "refresh-val"}}
+    ]
+
+
+def test_build_anyrouter_update_explains_new_api_has_session_without_credentials() -> None:
+    raw = json.dumps(
+        [
+            {"domain": "anyrouter.top", "name": "acw_tc", "value": "x"},
+            {"domain": "anyrouter.top", "name": "acw_sc__v2", "value": "y"},
+            {"domain": "anyrouter.top", "name": "cdn_sec_tc", "value": "z"},
+            {"domain": "anyrouter.top", "name": "new_api_has_session", "value": "1"},
+        ]
+    )
+
+    with pytest.raises(CookieFormatError, match="new_api_has_session"):
+        build_anyrouter_update(raw)

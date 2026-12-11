@@ -79,8 +79,8 @@ _SITE_READY_JS = f"""() => {{
 		const rect = wafBlockers.getBoundingClientRect?.();
 		if (rect && rect.width > 0 && rect.height > 0) return false;
 	}}
-	if (/\\/login/.test(location.pathname)) {{
-		return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('button') >= 2;
+	if (/\\/(login|sign-in|signin)/.test(location.pathname)) {{
+		return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('input[name="username"]') > 0 || countVisible('button') >= 2;
 	}}
 	return countVisible('a') > 0 || countVisible('button') > 0;
 }}"""
@@ -90,7 +90,7 @@ _LOGIN_SHELL_READY_JS = f"""() => {{
 	const text = document.body?.innerText || '';
 	const blocked = /请进行验证|为了更好的访问体验|访问受限|Access denied|verify you are human/i.test(text);
 	if (blocked) return false;
-	return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('button') >= 2;
+	return countVisible('.semi-card') > 0 || countVisible('#username') > 0 || countVisible('input[name="username"]') > 0 || countVisible('button') >= 2;
 }}"""
 
 _OPEN_EMAIL_FORM_JS = """() => {

@@ -4,6 +4,7 @@ from scripts.probe_mihomo_nodes import (
 	ProbeResult,
 	_get_provider_nodes,
 	classify_probe_response,
+	prioritize_nodes,
 	probe_nodes,
 )
 
@@ -193,4 +194,82 @@ def test_probe_nodes_fails_when_every_node_is_unreachable(monkeypatch) -> None:
 			provider='subscription',
 		)
 		is None
+	)
+
+
+def test_prioritize_nodes_ranks_native_first_and_banners_last() -> None:
+	nodes = [
+		'剩余流量：182.38 GB',
+		'距离下次重置剩余：3 天',
+		'2x专线-香港-4 (IPv6)',
+		'新加坡1|高速下载|移动优化',
+		'香港原生IP-1|勿跑大流量',
+		'香港原生IP-2|勿跑大流量',
+		'建议每天更新一次订阅',
+	]
+
+	assert prioritize_nodes(nodes) == [
+		'香港原生IP-1|勿跑大流量',
+		'香港原生IP-2|勿跑大流量',
+		'新加坡1|高速下载|移动优化',
+		'2x专线-香港-4 (IPv6)',
+		'剩余流量：182.38 GB',
+		'距离下次重置剩余：3 天',
+		'建议每天更新一次订阅',
+	]
+
+
+def test_probe_nodes_falls_back_to_native_node_over_banner(monkeypatch) -> None:
+	nodes = [
+		'剩余流量：182.38 GB',
+		'2x专线-香港-1',
+		'香港原生IP-1|勿跑大流量',
+		'香港原生IP-2|勿跑大流量',
+	]
+	selected = _install_probe_stub(
+		monkeypatch,
+		nodes,
+		{node: ProbeResult(403, 'cloudflare-challenge') for node in nodes},
+	)
+
+	assert (
+		probe_nodes(
+			'http://controller',
+			'CHECKIN',
+			'http://proxy',
+			'https://linux.do/session/current.json',
+			'cookie',
+			provider='subscription',
+			node_limit=2,
+		)
+		== '香港原生IP-1|勿跑大流量'
+	)
+	assert selected[0] == '香港原生IP-1|勿跑大流量'
+	assert selected[-1] == '香港原生IP-1|勿跑大流量'
+
+
+def test_probe_nodes_does_not_let_banner_override_real_node(monkeypatch) -> None:
+	nodes = [
+		'剩余流量：182.38 GB',
+		'香港原生IP-1|勿跑大流量',
+	]
+	_install_probe_stub(
+		monkeypatch,
+		nodes,
+		{
+			'剩余流量：182.38 GB': ProbeResult(200, 'json-without-authentication'),
+			'香港原生IP-1|勿跑大流量': ProbeResult(403, 'cloudflare-challenge'),
+		},
+	)
+
+	assert (
+		probe_nodes(
+			'http://controller',
+			'CHECKIN',
+			'http://proxy',
+			'https://linux.do/session/current.json',
+			'cookie',
+			provider='subscription',
+		)
+		== '香港原生IP-1|勿跑大流量'
 	)

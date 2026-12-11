@@ -20,7 +20,7 @@ import httpx
 from cloakbrowser import launch_async
 from dotenv import load_dotenv
 
-from utils.auth import login_with_api_credentials
+from utils.auth import CredentialLoginResult, login_with_api_credentials, refresh_access_token
 from utils.browser import (
 	BrowserLoginResult,
 	has_session_cookie,
@@ -76,7 +76,7 @@ def save_balance_hash(balance_hash):
 
 def generate_balance_hash(balances):
 	"""生成余额数据的hash"""
-	simple_balances = ({k: {'quota': v.get('quota')} for k, v in balances.items()} if balances else {})
+	simple_balances = {k: {'quota': v.get('quota')} for k, v in balances.items()} if balances else {}
 	balance_json = json.dumps(simple_balances, sort_keys=True, separators=(',', ':'))
 	return hashlib.sha256(balance_json.encode('utf-8')).hexdigest()[:16]
 
@@ -329,10 +329,7 @@ def get_user_info_after_check_in(
 		return user_info_after
 
 	if not (
-		user_info_before
-		and user_info_before.get('success')
-		and user_info_after
-		and user_info_after.get('success')
+		user_info_before and user_info_before.get('success') and user_info_after and user_info_after.get('success')
 	):
 		if user_info_after and user_info_after.get('success'):
 			print(f'[INFO] {account_name}: Balance after check-in: {user_info_after["display"]}')
@@ -375,7 +372,7 @@ async def prepare_cookies(account_name: str, provider_config, user_cookies: dict
 	else:
 		print(f'[INFO] {account_name}: Bypass WAF not required, using user cookies directly')
 
-	return {**waf_cookies, **user_cookies}
+	return {**user_cookies, **waf_cookies}
 
 
 def execute_check_in(client, account_name: str, provider_config, headers: dict):
@@ -412,7 +409,9 @@ def execute_check_in(client, account_name: str, provider_config, headers: dict):
 				print(f'[FAILED] {account_name}: Check-in failed - Invalid response format')
 				return False
 	else:
-		print(f'[FAILED] {account_name}: Check-in failed - HTTP {response.status_code}')
+		snippet = ' '.join(response.text.split())[:160]
+		error_detail = f'HTTP {response.status_code}' + (f' - {snippet}' if snippet else '')
+		print(f'[FAILED] {account_name}: Check-in failed - {error_detail}')
 		return False
 
 
@@ -484,26 +483,35 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 
 	print(f'[INFO] {account_name}: Using provider "{account.provider}" ({provider_config.domain})')
 
-	# 邮箱密码优先
-	all_cookies = None
+	# 认证优先级：个人访问令牌 (access_token) -> 邮箱/用户名密码 -> Cookie
+	all_cookies: dict | None = None
 	resolved_api_user: str | None = None
+	resolved_access_token: str | None = None
 	auth_method = None
-	if account.has_login_credentials():
+	if account.has_access_token():
+		print(f'[INFO] {account_name}: Using configured access_token (Bearer auth)...')
+		all_cookies = await prepare_cookies(account_name, provider_config, {})
+		if all_cookies is None:
+			return False, None, None
+		resolved_access_token = account.access_token
+		auth_method = 'access token'
+	elif account.has_login_credentials():
 		print(f'[INFO] {account_name}: Attempting email/password login (priority)...')
 		assert account.email is not None and account.password is not None
-		# 有 WAF 保护的站点连登录接口都会被拦截，需先用浏览器取得放行 cookie。
-		seed_cookies = None
-		if provider_config.needs_waf_cookies():
-			seed_cookies = await get_waf_cookies_with_browser(
-				account_name,
-				f'{provider_config.domain}{provider_config.login_path}',
-				provider_config.waf_cookie_names or [],
-				use_proxy=provider_config.use_proxy,
-			)
-			if not seed_cookies:
-				print(f'[FAILED] {account_name}: Unable to get WAF cookies for credential login')
-				return False, None, None
+		login_result: CredentialLoginResult | BrowserLoginResult | None
 		if provider_config.login_api_path:
+			# 有 WAF 保护的站点连登录接口都会被拦截，需先用浏览器取得放行 cookie。
+			seed_cookies = None
+			if provider_config.needs_waf_cookies():
+				seed_cookies = await get_waf_cookies_with_browser(
+					account_name,
+					f'{provider_config.domain}{provider_config.login_path}',
+					provider_config.waf_cookie_names or [],
+					use_proxy=provider_config.use_proxy,
+				)
+				if not seed_cookies:
+					print(f'[FAILED] {account_name}: Unable to get WAF cookies for credential login')
+					return False, None, None
 			login_result = await login_with_api_credentials(
 				provider_config.domain,
 				provider_config.login_api_path,
@@ -516,6 +524,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 				seed_cookies=seed_cookies,
 			)
 		else:
+			# 真实浏览器登录流程会自行通过 WAF 挑战，避免提前启动无头浏览器重复触发限流。
 			login_result = await login_with_credentials(
 				account_name,
 				provider_config,
@@ -526,6 +535,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if login_result:
 			all_cookies = login_result.cookies
 			resolved_api_user = login_result.api_user
+			resolved_access_token = getattr(login_result, 'access_token', None)
 			auth_method = 'email/password'
 		else:
 			print(f'[FAILED] {account_name}: Email/password login failed, will not use stale session cookies')
@@ -535,10 +545,20 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		if not user_cookies:
 			print(f'[FAILED] {account_name}: Invalid configuration format')
 			return False, None, None
+		if (
+			provider_config.name == 'anyrouter'
+			and 'new_api_has_session' in user_cookies
+			and 'session' not in user_cookies
+			and 'new_api_refresh' not in user_cookies
+		):
+			print(
+				f'[WARN] {account_name}: Cookies contain only new_api_has_session without new_api_refresh; '
+				'configure access_token (Security -> Access Tokens) or username/email + password'
+			)
 		all_cookies = await prepare_cookies(account_name, provider_config, user_cookies)
 		auth_method = 'session cookies'
 
-	if not all_cookies:
+	if all_cookies is None or (not all_cookies and not resolved_access_token):
 		return False, None, None
 
 	print(f'[AUTH] {account_name}: Using auth method -> {auth_method}')
@@ -549,6 +569,7 @@ async def check_in_account(account: AccountConfig, account_index: int, app_confi
 		account_name,
 		provider_config,
 		api_user_override=resolved_api_user,
+		access_token_override=resolved_access_token,
 		use_proxy=provider_config.use_proxy,
 	)
 
@@ -560,6 +581,7 @@ def run_check_in_requests(
 	provider_config,
 	*,
 	api_user_override: str | None = None,
+	access_token_override: str | None = None,
 	use_proxy: bool = False,
 ) -> tuple[bool, dict | None, dict | None]:
 	"""执行 HTTP 签到请求（同步，避免在 async 上下文中使用阻塞 httpx）。"""
@@ -591,8 +613,23 @@ def run_check_in_requests(
 				'Sec-Fetch-Site': 'same-origin',
 			}
 
+			access_token = access_token_override or account.access_token
 			api_user = api_user_override or account.api_user
-			if api_user:
+			if not access_token and 'new_api_refresh' in all_cookies:
+				refreshed = refresh_access_token(
+					client,
+					provider_config.domain,
+					headers,
+					account_name=account_name,
+				)
+				if refreshed:
+					access_token, refreshed_user = refreshed
+					if not api_user and refreshed_user:
+						api_user = refreshed_user
+
+			if access_token:
+				headers['Authorization'] = f'Bearer {access_token}'
+			elif api_user:
 				headers[provider_config.api_user_key] = api_user
 			elif provider_config.requires_api_user:
 				print(f'[WARN] {account_name}: Provider requires {provider_config.api_user_key}, but it is missing')
@@ -649,7 +686,7 @@ def is_disabled_provider_target(target: str, disabled: set[str]) -> bool:
 			return True
 
 		if normalized.startswith(name):
-			remainder = normalized[len(name):]
+			remainder = normalized[len(name) :]
 			if remainder.startswith('-') or remainder.isdigit():
 				return True
 
@@ -713,10 +750,7 @@ async def main():
 					if str(account.provider).strip().lower() in disabled_providers
 				}
 			)
-			print(
-				f'[INFO] Skipped disabled provider(s): {", ".join(skipped_names)} '
-				f'({skipped_count} account(s))'
-			)
+			print(f'[INFO] Skipped disabled provider(s): {", ".join(skipped_names)} ({skipped_count} account(s))')
 			if not enabled_accounts:
 				print('[INFO] All selected accounts are disabled via DISABLED_PROVIDERS; exiting successfully')
 				sys.exit(0)

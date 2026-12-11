@@ -92,10 +92,12 @@ class AppConfig:
 			'anyrouter': ProviderConfig(
 				name='anyrouter',
 				domain='https://anyrouter.top',
-				login_path='/login',
-				sign_in_path='/api/user/sign_in',
+				login_path='/sign-in',
+				login_api_path='/api/user/login',
+				sign_in_path='/api/user/checkin',
 				user_info_path='/api/user/self',
 				api_user_key='new-api-user',
+				requires_api_user=False,
 				bypass_method='waf_cookies',
 				waf_cookie_names=['acw_tc', 'cdn_sec_tc', 'acw_sc__v2'],
 				use_proxy=False,
@@ -196,6 +198,7 @@ class AccountConfig:
 	email: str | None = None
 	password: str | None = None
 	delay_seconds: int = 0
+	access_token: str | None = None
 
 	@classmethod
 	def from_dict(cls, data: dict, index: int) -> 'AccountConfig':
@@ -203,6 +206,10 @@ class AccountConfig:
 		provider = data.get('provider', 'anyrouter')
 		name = data.get('name', f'Account {index + 1}')
 		login_identifier = data.get('username') or data.get('email')
+		raw_access_token = data.get('access_token')
+		access_token = (
+			raw_access_token.strip() if isinstance(raw_access_token, str) and raw_access_token.strip() else None
+		)
 
 		return cls(
 			cookies=data.get('cookies'),
@@ -212,7 +219,12 @@ class AccountConfig:
 			email=login_identifier,
 			password=data.get('password'),
 			delay_seconds=_parse_delay_seconds(data.get('delay_seconds', 0)),
+			access_token=access_token,
 		)
+
+	def has_access_token(self) -> bool:
+		"""是否配置了个人访问令牌（Bearer access_token）"""
+		return bool(self.access_token)
 
 	def has_login_credentials(self) -> bool:
 		"""是否配置了邮箱密码登录"""
@@ -267,8 +279,14 @@ def _parse_accounts_config(
 			):
 				account_dict['name'] = '无名公益站'
 
+			raw_access_token = account_dict.get('access_token')
+			if raw_access_token is not None and (not isinstance(raw_access_token, str) or not raw_access_token.strip()):
+				print(f'ERROR: {env_name} account {i + 1} access_token must be a non-empty string')
+				return None
+			has_access_token = isinstance(raw_access_token, str) and bool(raw_access_token.strip())
+
 			login_identifier = account_dict.get('username') or account_dict.get('email')
-			api_user_optional = default_provider == 'apichatgpt'
+			api_user_optional = default_provider in {'apichatgpt', 'anyrouter'} or has_access_token
 			if 'api_user' not in account_dict and not api_user_optional:
 				has_login = login_identifier and account_dict.get('password')
 				if not has_login:
@@ -281,8 +299,8 @@ def _parse_accounts_config(
 			has_cookies = 'cookies' in account_dict and account_dict['cookies']
 			has_login = login_identifier and account_dict.get('password')
 
-			if not has_cookies and not has_login:
-				print(f'ERROR: {env_name} account {i + 1} must have either cookies or email+password')
+			if not has_access_token and not has_cookies and not has_login:
+				print(f'ERROR: {env_name} account {i + 1} must have access_token, cookies, or email+password')
 				return None
 
 			if 'name' in account_dict and not account_dict['name']:
@@ -437,8 +455,5 @@ def select_accounts_for_target(
 			return None
 		return [api_accounts[account_number - 1]]
 
-	print(
-		f'ERROR: Unsupported CHECKIN_TARGET "{raw_target}". '
-		'Use all, non-apichatgpt, or apichatgpt-N'
-	)
+	print(f'ERROR: Unsupported CHECKIN_TARGET "{raw_target}". Use all, non-apichatgpt, or apichatgpt-N')
 	return None

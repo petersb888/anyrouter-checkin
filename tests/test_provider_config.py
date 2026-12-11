@@ -374,3 +374,44 @@ def test_is_disabled_provider_target_matches_only_disabled_providers():
 	assert is_disabled_provider_target('non-apichatgpt', {'apichatgpt'}) is False
 	assert is_disabled_provider_target('apichatgpt-2', set()) is False
 	assert is_disabled_provider_target('psyche-1', {'apichatgpt'}) is False
+
+
+def test_anyrouter_provider_uses_v1_auth_and_checkin_endpoints(monkeypatch):
+	monkeypatch.delenv('PROVIDERS', raising=False)
+
+	provider = AppConfig.load_from_env().providers['anyrouter']
+
+	assert provider.domain == 'https://anyrouter.top'
+	assert provider.login_path == '/sign-in'
+	assert provider.login_api_path == '/api/user/login'
+	assert provider.sign_in_path == '/api/user/checkin'
+	assert provider.user_info_path == '/api/user/self'
+	assert provider.requires_api_user is False
+	assert provider.needs_waf_cookies() is True
+
+
+def test_anyrouter_accounts_accept_access_token_without_cookies_or_api_user(monkeypatch):
+	monkeypatch.delenv('AGENTROUTER_ACCOUNTS', raising=False)
+	monkeypatch.delenv('PSYCHE_ACCOUNTS', raising=False)
+	monkeypatch.delenv('APICHATGPT_ACCOUNTS', raising=False)
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps([{'name': 'AnyRouter', 'access_token': 'nap_synthetic_token'}]),
+	)
+
+	accounts = load_accounts_config()
+
+	assert accounts is not None
+	assert len(accounts) == 1
+	assert accounts[0].has_access_token() is True
+	assert accounts[0].access_token == 'nap_synthetic_token'
+	assert accounts[0].api_user is None
+
+
+def test_anyrouter_accounts_reject_empty_access_token(monkeypatch):
+	monkeypatch.setenv(
+		'ANYROUTER_ACCOUNTS',
+		json.dumps([{'name': 'AnyRouter', 'access_token': '   '}]),
+	)
+
+	assert load_accounts_config() is None
